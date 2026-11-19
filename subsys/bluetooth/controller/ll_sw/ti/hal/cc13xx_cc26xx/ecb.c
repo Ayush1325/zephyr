@@ -8,80 +8,26 @@
 
 #include <string.h>
 
-#include <zephyr/irq.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
 
-#include <soc.h>
-#include <driverlib/aes.h>
-#include <driverlib/interrupt.h>
-#include <ti/drivers/Power.h>
-#include <ti/drivers/power/PowerCC26X2.h>
-
 #include "hal/ecb.h"
+#include "hal/cc13xx_cc26xx/aes.h"
 
 #include "hal/debug.h"
 
-/* Key store areas used by the controller, by TI convention for plaintext keys */
-#define ECB_KEY_AREA AES_KEY_AREA_6
-
-static void crypto_power_get(void)
-{
-	static bool powered;
-
-	if (!powered) {
-		Power_setDependency(PowerCC26XX_PERIPH_CRYPTO);
-		powered = true;
-	}
-}
-
-/* Single block AES-128 encryption, FIPS-197 byte order. The AES block is
- * shared by all contexts the controller runs in, so the operation runs with
- * interrupts locked; a block takes a few microseconds.
- */
+/* Single block AES-128 encryption, FIPS-197 byte order */
 static void aes_ecb_be(uint8_t const *const key_be, uint8_t const *const in_be,
 		       uint8_t *const out_be)
 {
-	uint8_t key[16] __aligned(4);
 	uint8_t in[16] __aligned(4);
 	uint8_t out[16] __aligned(4);
-	unsigned int irq_key;
-	uint32_t status;
 
-	memcpy(key, key_be, sizeof(key));
 	memcpy(in, in_be, sizeof(in));
 
-	irq_key = irq_lock();
-
-	crypto_power_get();
-
-	status = AESWriteToKeyStore(key, sizeof(key), ECB_KEY_AREA);
-	LL_ASSERT(status == AES_SUCCESS);
-
-	/* Poll for the result: AESWriteToKeyStore() enables the crypto IRQ in
-	 * the NVIC.
-	 */
-	IntDisable(INT_CRYPTO_RESULT_AVAIL_IRQ);
-	AESIntDisable(AES_DMA_IN_DONE);
-	AESSelectAlgorithm(AES_ALGSEL_AES);
-
-	status = AESReadFromKeyStore(ECB_KEY_AREA);
-	LL_ASSERT(status == AES_SUCCESS);
-
-	AESSetCtrl(CRYPTO_AESCTL_DIR);
-	AESSetDataLength(sizeof(in));
-	AESSetAuthLength(0U);
-
-	AESStartDMAOperation(in, sizeof(in), out, sizeof(out));
-	status = AESWaitForIRQFlags(AES_RESULT_RDY | AES_DMA_BUS_ERR);
-	LL_ASSERT((status & AES_DMA_BUS_ERR) == 0U);
-
-	AESIntClear(AES_RESULT_RDY | AES_DMA_BUS_ERR);
-	AESInvalidateKey(ECB_KEY_AREA);
-	AESSelectAlgorithm(0x00);
-	IntPendClear(INT_CRYPTO_RESULT_AVAIL_IRQ);
-
-	irq_unlock(irq_key);
+	hal_aes_begin(key_be);
+	hal_aes_ecb(in, out, sizeof(in));
+	hal_aes_end();
 
 	memcpy(out_be, out, sizeof(out));
 }

@@ -38,6 +38,8 @@
 #include "lll_prof_internal.h"
 #include "lll_conn_ti.h"
 
+#include "hal/cc13xx_cc26xx/ccm.h"
+
 #include "hal/debug.h"
 
 #include <driverlib/rf_ble_cmd.h>
@@ -48,12 +50,19 @@
 #define PDU_RX_OCTETS_MAX LL_LENGTH_OCTETS_RX_MAX
 #define PDU_TX_OCTETS_MAX LL_LENGTH_OCTETS_TX_MAX
 
-/* Received data channel PDUs, header and payload */
-#define RX_ENTRY_SIZE  RADIO_RX_ENTRY_SIZE(PDU_DC_LL_HEADER_SIZE + PDU_RX_OCTETS_MAX)
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+#define MIC_SIZE PDU_MIC_SIZE
+#else /* !CONFIG_BT_CTLR_LE_ENC */
+#define MIC_SIZE 0U
+#endif /* !CONFIG_BT_CTLR_LE_ENC */
+
+/* Received data channel PDUs, header, payload and MIC */
+#define RX_ENTRY_SIZE  RADIO_RX_ENTRY_SIZE(PDU_DC_LL_HEADER_SIZE + PDU_RX_OCTETS_MAX + MIC_SIZE)
 #define RX_ENTRY_COUNT 4U
 
-/* Transmitted data channel PDUs: the LLID byte and the payload */
-#define TX_ENTRY_SIZE  ROUND_UP(offsetof(rfc_dataEntryGeneral_t, data) + 1U + PDU_TX_OCTETS_MAX, 4U)
+/* Transmitted data channel PDUs: the LLID byte, the payload and the MIC */
+#define TX_ENTRY_SIZE  ROUND_UP(offsetof(rfc_dataEntryGeneral_t, data) + 1U + \
+				PDU_TX_OCTETS_MAX + MIC_SIZE, 4U)
 #define TX_ENTRY_COUNT 4U
 
 /* Initial sequence number status of a connection: lastRxSn, lastTxSn and
@@ -92,12 +101,16 @@ static struct {
 		memq_link_t *link;
 		uint16_t offset_end;
 		bool is_last;
+		bool is_enc;
 	} tx_map[TX_ENTRY_COUNT];
 	uint8_t tx_count;
 	uint8_t tx_acked;
 	uint32_t rx_ready_us;
 	bool is_periph;
 	bool is_aborted;
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+	uint8_t mic_state;
+#endif /* CONFIG_BT_CTLR_LE_ENC */
 } conn_ev;
 
 int lll_conn_init(void)
@@ -218,6 +231,20 @@ static uint8_t rx_entries_get(void)
 	return n;
 }
 
+/* Largest received PDU payload, including the MIC when encrypted */
+static uint8_t rx_octets_max_get(struct lll_conn *lll)
+{
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+	if (lll->enc_rx) {
+		return PDU_RX_OCTETS_MAX + PDU_MIC_SIZE;
+	}
+#else /* !CONFIG_BT_CTLR_LE_ENC */
+	ARG_UNUSED(lll);
+#endif /* !CONFIG_BT_CTLR_LE_ENC */
+
+	return PDU_RX_OCTETS_MAX;
+}
+
 static uint8_t phy_mode_get(uint8_t phy)
 {
 	switch (phy) {
@@ -252,6 +279,9 @@ void lll_conn_event_post(struct lll_conn *lll, uint8_t chan, uint32_t start_rat,
 	conn_ev.is_periph = (lll->role != 0U);
 	conn_ev.rx_ready_us = rx_ready_us;
 	conn_ev.is_aborted = false;
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+	conn_ev.mic_state = LLL_CONN_MIC_NONE;
+#endif /* CONFIG_BT_CTLR_LE_ENC */
 
 	n = rx_entries_get();
 	radio_rxq_init(&conn_ev.rxq, conn_ev.rx_buf, RX_ENTRY_SIZE, n);
@@ -284,7 +314,7 @@ void lll_conn_event_post(struct lll_conn *lll, uint8_t chan, uint32_t start_rat,
 
 		spar->timeoutTrigger.triggerType = TRIG_ABSTIME;
 		spar->timeoutTime = timeout_rat;
-		spar->maxRxPktLen = PDU_RX_OCTETS_MAX;
+		spar->maxRxPktLen = rx_octets_max_get(lll);
 		spar->endTrigger.triggerType = TRIG_ABSTIME;
 		spar->endTime = end_rat;
 
@@ -292,7 +322,7 @@ void lll_conn_event_post(struct lll_conn *lll, uint8_t chan, uint32_t start_rat,
 	} else {
 		par->endTrigger.triggerType = TRIG_ABSTIME;
 		par->endTime = end_rat;
-		par->maxRxPktLen = PDU_RX_OCTETS_MAX;
+		par->maxRxPktLen = rx_octets_max_get(lll);
 
 		cmd->commandNo = CMD_BLE5_MASTER;
 	}
@@ -314,6 +344,28 @@ void lll_conn_event_post(struct lll_conn *lll, uint8_t chan, uint32_t start_rat,
 	LL_ASSERT(!err);
 }
 
+/* Copy a TX payload after the LLID byte in data, encrypted with the given
+ * packet counter if encryption is on. Returns true if encrypted.
+ */
+static bool tx_payload_set(struct lll_conn *lll, uint64_t counter, uint8_t *data,
+			   const uint8_t *payload, uint16_t len)
+{
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+	if (lll->enc_tx && (len != 0U)) {
+		hal_ccm_encrypt(&lll->ccm_tx, counter, data[0], payload, &data[1], len);
+
+		return true;
+	}
+#else /* !CONFIG_BT_CTLR_LE_ENC */
+	ARG_UNUSED(lll);
+	ARG_UNUSED(counter);
+#endif /* !CONFIG_BT_CTLR_LE_ENC */
+
+	memcpy(&data[1], payload, len);
+
+	return false;
+}
+
 /* Fill the TX queue from the connection's TX node queue, fragmenting PDUs
  * longer than the maximum TX octets. The first entry is the fragment that
  * was sent but not acknowledged in the last event, if any: the TX queue
@@ -322,8 +374,10 @@ void lll_conn_event_post(struct lll_conn *lll, uint8_t chan, uint32_t start_rat,
 static void tx_build(struct lll_conn *lll)
 {
 	uint16_t max_tx_octets = ull_conn_lll_max_tx_octets_get(lll);
+	uint8_t n_max = TX_ENTRY_COUNT;
 	uint8_t *prev = NULL;
 	memq_link_t *link;
+	uint64_t counter;
 	uint16_t offset;
 	uint8_t n = 0U;
 
@@ -333,7 +387,23 @@ static void tx_build(struct lll_conn *lll)
 	offset = lll->packet_tx_head_offset;
 	link = lll->memq_tx.head;
 
-	while ((link != lll->memq_tx.tail) && (n < TX_ENTRY_COUNT)) {
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+	counter = lll->ccm_tx.counter;
+#else /* !CONFIG_BT_CTLR_LE_ENC */
+	counter = 0U;
+#endif /* !CONFIG_BT_CTLR_LE_ENC */
+
+	/* An LL control PDU is sent in an event of its own: the encryption
+	 * state can change with it, and the TX entries are prepared before the
+	 * event.
+	 */
+	if ((link != lll->memq_tx.tail) &&
+	    (((struct pdu_data *)((struct node_tx *)link->mem)->pdu)->ll_id ==
+	     PDU_DATA_LLID_CTRL)) {
+		n_max = 1U;
+	}
+
+	while ((link != lll->memq_tx.tail) && (n < n_max)) {
 		struct node_tx *tx = link->mem;
 		struct pdu_data *p = (void *)tx->pdu;
 		uint16_t pdu_len = p->len;
@@ -355,8 +425,14 @@ static void tx_build(struct lll_conn *lll)
 			e->length = 1U + len;
 
 			data[0] = (offset != 0U) ? PDU_DATA_LLID_DATA_CONTINUE : p->ll_id;
-			memcpy(&data[1], (uint8_t *)p + offsetof(struct pdu_data, lldata) + offset,
-			       len);
+			conn_ev.tx_map[n].is_enc =
+				tx_payload_set(lll, counter, data,
+					       (uint8_t *)p + offsetof(struct pdu_data, lldata) +
+					       offset, len);
+			if (conn_ev.tx_map[n].is_enc) {
+				e->length += MIC_SIZE;
+				counter++;
+			}
 
 			offset += len;
 			conn_ev.tx_map[n].link = link;
@@ -371,7 +447,7 @@ static void tx_build(struct lll_conn *lll)
 			conn_ev.txq.pLastEntry = (uint8_t *)e;
 			prev = (uint8_t *)e;
 			n++;
-		} while ((offset < pdu_len) && (n < TX_ENTRY_COUNT));
+		} while ((offset < pdu_len) && (n < n_max));
 
 		offset = 0U;
 		link = link->next;
@@ -399,6 +475,12 @@ static void tx_ack(struct lll_conn *lll)
 		link = conn_ev.tx_map[i].link;
 		LL_ASSERT(link == lll->memq_tx.head);
 
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+		if (conn_ev.tx_map[i].is_enc) {
+			lll->ccm_tx.counter++;
+		}
+#endif /* CONFIG_BT_CTLR_LE_ENC */
+
 		if (!conn_ev.tx_map[i].is_last) {
 			struct pdu_data *p = (void *)((struct node_tx *)link->mem)->pdu;
 
@@ -424,6 +506,81 @@ static void tx_ack(struct lll_conn *lll)
 	}
 }
 
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+static inline bool ctrl_pdu_len_check(uint8_t len)
+{
+	return len <= (offsetof(struct pdu_data, llctrl) + sizeof(struct pdu_data_llctrl));
+}
+
+/* Decrypt a received PDU into pdu, returns false if it is dropped */
+static bool rx_decrypt(struct lll_conn *lll, struct radio_rx_pkt *pkt, struct pdu_data *pdu)
+{
+	uint8_t len = pkt->pdu[1];
+	bool mic_valid;
+
+	if (len < PDU_MIC_SIZE) {
+		conn_ev.mic_state = LLL_CONN_MIC_FAIL;
+
+		return false;
+	}
+
+	mic_valid = hal_ccm_decrypt(&lll->ccm_rx, lll->ccm_rx.counter, pkt->pdu[0],
+				    &pkt->pdu[PDU_DC_LL_HEADER_SIZE],
+				    (uint8_t *)pdu + PDU_DC_LL_HEADER_SIZE,
+				    len - PDU_MIC_SIZE);
+
+	if (!mic_valid && (lll->ccm_rx.counter == 0U) &&
+	    ((pkt->pdu[0] & 0x03U) == PDU_DATA_LLID_CTRL) && ctrl_pdu_len_check(len)) {
+		/* An LL control PDU received in the middle of the LL
+		 * encryption procedure with MIC failure could be unencrypted.
+		 */
+		memcpy(pdu, pkt->pdu, PDU_DC_LL_HEADER_SIZE + len);
+
+		return true;
+	}
+
+	if (!mic_valid) {
+		conn_ev.mic_state = LLL_CONN_MIC_FAIL;
+
+		return false;
+	}
+
+	memcpy(pdu, pkt->pdu, PDU_DC_LL_HEADER_SIZE);
+	pdu->len = len - PDU_MIC_SIZE;
+
+	lll->ccm_rx.counter++;
+	conn_ev.mic_state = LLL_CONN_MIC_PASS;
+
+	return true;
+}
+#endif /* CONFIG_BT_CTLR_LE_ENC */
+
+/* Copy a received PDU into pdu, decrypted if encryption is on. Returns false
+ * if the PDU is dropped.
+ */
+static bool rx_payload_get(struct lll_conn *lll, struct radio_rx_pkt *pkt, struct pdu_data *pdu)
+{
+#if defined(CONFIG_BT_CTLR_LE_ENC)
+	if (lll->enc_rx) {
+		/* After a MIC failure the connection is terminated, drop what
+		 * follows.
+		 */
+		if (conn_ev.mic_state == LLL_CONN_MIC_FAIL) {
+			return false;
+		}
+
+		return rx_decrypt(lll, pkt, pdu);
+	}
+#else /* !CONFIG_BT_CTLR_LE_ENC */
+	ARG_UNUSED(lll);
+#endif /* !CONFIG_BT_CTLR_LE_ENC */
+
+	LL_ASSERT(pkt->len <= (PDU_DC_LL_HEADER_SIZE + PDU_RX_OCTETS_MAX));
+	memcpy(pdu, pkt->pdu, pkt->len);
+
+	return true;
+}
+
 static void rx_process(struct lll_conn *lll)
 {
 	struct radio_rx_pkt pkt;
@@ -437,11 +594,13 @@ static void rx_process(struct lll_conn *lll)
 		 */
 		node_rx = ull_pdu_rx_alloc_peek(3);
 		LL_ASSERT(node_rx);
-		LL_ASSERT(pkt.len <= (PDU_DC_LL_HEADER_SIZE + PDU_RX_OCTETS_MAX));
+
+		if (!rx_payload_get(lll, &pkt, (void *)node_rx->pdu)) {
+			radio_rxq_release(&conn_ev.rxq, false);
+			continue;
+		}
 
 		ull_pdu_rx_alloc();
-
-		memcpy(node_rx->pdu, pkt.pdu, pkt.len);
 
 		node_rx->hdr.type = NODE_RX_TYPE_DC_PDU;
 		node_rx->hdr.handle = lll->handle;
@@ -508,7 +667,7 @@ static void radio_cb(void *param, bool is_done, enum radio_status status)
 	e->is_aborted = conn_ev.is_aborted && conn_ev.is_periph && (out->nTx == 0U);
 
 #if defined(CONFIG_BT_CTLR_LE_ENC)
-	e->mic_state = LLL_CONN_MIC_NONE;
+	e->mic_state = conn_ev.mic_state;
 #endif /* CONFIG_BT_CTLR_LE_ENC */
 
 #if defined(CONFIG_BT_PERIPHERAL)
