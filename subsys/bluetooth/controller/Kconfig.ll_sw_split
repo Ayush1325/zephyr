@@ -101,6 +101,33 @@ config BT_LLL_VENDOR_OPENISA
 	help
 	  Use OpenISA Lower Link Layer implementation.
 
+config BT_LLL_VENDOR_TI
+	bool "Use TI CC13xx/CC26xx LLL"
+	depends on SOC_SERIES_CC13X2X7_CC26X2X7
+	depends on HAS_CC13X2X7_CC26X2X7_SDK
+
+	select BT_HAS_HCI_VS
+	select BT_CTLR_ENTROPY_SUPPORT
+	select BT_CTLR_CRYPTO_SUPPORT
+	select BT_CTLR_CONN_PARAM_REQ_SUPPORT
+	select BT_CTLR_PER_INIT_FEAT_XCHG_SUPPORT
+	select BT_CTLR_DATA_LEN_UPDATE_SUPPORT
+	select BT_CTLR_PHY_UPDATE_SUPPORT
+	select BT_CTLR_PHY_2M_SUPPORT
+	select BT_CTLR_CHAN_SEL_2_SUPPORT
+	select BT_CTLR_CONN_RSSI_SUPPORT
+	select BT_CTLR_EXT_REJ_IND_SUPPORT
+
+	select BT_TICKER_CNTR_FREE_RUNNING
+	select BT_TICKER_REMAINDER_SUPPORT
+	select BT_TICKER_UPDATE if BT_BROADCASTER || BT_CONN
+
+	default y
+	help
+	  Use the Lower Link Layer implementation for the TI CC13xx/CC26xx
+	  RF core. The RF core runs complete BLE radio events from one radio
+	  command.
+
 # BT_CTLR_DF_SUPPORT is a wrapper for all DF features. Here we select features that are supported by
 # Zephyr's Bluetooth LE Controller.
 config BT_CTLR_DF_SUPPORT
