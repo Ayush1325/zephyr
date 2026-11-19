@@ -33,6 +33,10 @@ config BLE_CC13XX_CC26XX
 	bool
 	default y
 
+config BT_LLL_VENDOR_TI
+	# required for linking with PowerCC26X2_config in power.c
+	select PM
+
 endif # BT
 
 endif # SOC_SERIES_CC13X2X7_CC26X2X7
