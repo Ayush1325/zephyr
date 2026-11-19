@@ -11,6 +11,13 @@
 	sram0: memory@20000000 {
 		reg = <0x20000000 DT_SIZE_K(144)>;
 	};
+
+	soc {
+		bt_hci_controller: bt_hci_controller {
+			compatible = "zephyr,bt-hci-ll-sw-split";
+			status = "disabled";
+		};
+	};
 };
 
 &flash0 {
